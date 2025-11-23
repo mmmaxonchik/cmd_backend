@@ -52,7 +52,7 @@ func getEnv(key, def string) string {
 func loadConfig() *Config {
 	cfg := &Config{
 		ListenAddr: getEnv("LISTEN_ADDR", ":8080"),
-		Image:      getEnv("DOCKER_IMAGE", "mmmmaxonchik/command_line:backend"),
+		Image:      getEnv("DOCKER_IMAGE", "mmmmaxonchik/command_line:execution"),
 		APIURL:     getEnv("API_URL", "http://localhost:8080"),
 	}
 	return cfg
@@ -179,15 +179,47 @@ type destroyRequest struct {
 }
 
 func generatePassword(length int) (string, error) {
-	const chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	if length < 8 {
+		length = 12
+	}
+
+	const (
+		lowercase = "abcdefghijklmnopqrstuvwxyz"
+		uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		digits    = "0123456789"
+		special   = "!@#$%^&*"
+	)
+
 	bytes := make([]byte, length)
-	if _, err := rand.Read(bytes); err != nil {
-		return "", err
+
+	bytes[0] = lowercase[randInt(len(lowercase))]
+	bytes[1] = uppercase[randInt(len(uppercase))]
+	bytes[2] = digits[randInt(len(digits))]
+	bytes[3] = special[randInt(len(special))]
+
+	allChars := lowercase + uppercase + digits + special
+	for i := 4; i < length; i++ {
+		bytes[i] = allChars[randInt(len(allChars))]
 	}
-	for i, b := range bytes {
-		bytes[i] = chars[b%byte(len(chars))]
+
+	for i := len(bytes) - 1; i > 0; i-- {
+		j := randInt(i + 1)
+		bytes[i], bytes[j] = bytes[j], bytes[i]
 	}
+
 	return string(bytes), nil
+}
+
+func randInt(max int) int {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return 0
+	}
+	var num uint64
+	for i := 0; i < 8; i++ {
+		num = num<<8 | uint64(b[i])
+	}
+	return int(num % uint64(max))
 }
 
 func (b *Backend) extractPasswordFromCmd(ctx context.Context, containerID string) (string, error) {
@@ -213,7 +245,7 @@ func (b *Backend) extractPasswordFromCmd(ctx context.Context, containerID string
 	return "", fmt.Errorf("password not found in container command")
 }
 
-func (b *Backend) getCredentialsFromContainer(ctx context.Context, containerID string) (*ContainerCredentials, error) {
+func (b *Backend) getCredentialsFromContainer(ctx context.Context, containerID string, originalUsername string) (*ContainerCredentials, error) {
 	containerInfo, err := b.cli.ContainerInspect(ctx, containerID)
 	if err != nil {
 		return nil, err
@@ -233,7 +265,7 @@ func (b *Backend) getCredentialsFromContainer(ctx context.Context, containerID s
 	}
 
 	return &ContainerCredentials{
-		Username: strings.TrimPrefix(containerInfo.Name, "/"),
+		Username: originalUsername,
 		Password: password,
 		Port:     port,
 	}, nil
@@ -246,8 +278,8 @@ func getStartCommand(username, password string, timeToLive int) []string {
 	}
 
 	defaultCmd := fmt.Sprintf(`
-		$userName = "%s";
-		$password = "%s";
+		$userName = '%s';
+		$password = '%s';
 		$securePassword = ConvertTo-SecureString -String $password -AsPlainText -Force;
 		New-LocalUser -Name $userName -Password $securePassword -FullName "SSH User";
 		Add-LocalGroupMember -Group "Administrators" -Member $userName;
@@ -344,7 +376,8 @@ func (b *Backend) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	if existing != nil {
 		if port, ok := getPublishedPortForSSH(existing); ok {
-			creds, err := b.getCredentialsFromContainer(ctx, existing.ID)
+
+			creds, err := b.getCredentialsFromContainer(ctx, existing.ID, req.Username)
 			if err != nil {
 				http.Error(w, "failed to get credentials from container: "+err.Error(), http.StatusInternalServerError)
 				return
