@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -324,22 +323,6 @@ func getPublishedPortForSSH(c *types.Container) (int, bool) {
 	return 0, false
 }
 
-func pickFreePort() (int, error) {
-	const start = 20000
-	const end = 21000
-
-	for port := start; port <= end; port++ {
-		addr := fmt.Sprintf(":%d", port)
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		_ = l.Close()
-		return port, nil
-	}
-	return 0, fmt.Errorf("no free ports in range %d-%d", start, end)
-}
-
 func (b *Backend) handleConnect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -401,12 +384,6 @@ func (b *Backend) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	freePort, err := pickFreePort()
-	if err != nil {
-		http.Error(w, "no free port: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
 	password, err := generatePassword(12)
 	if err != nil {
 		http.Error(w, "password generation error: "+err.Error(), http.StatusInternalServerError)
@@ -422,7 +399,7 @@ func (b *Backend) handleConnect(w http.ResponseWriter, r *http.Request) {
 		sshPort: []nat.PortBinding{
 			{
 				HostIP:   "0.0.0.0",
-				HostPort: strconv.Itoa(freePort),
+				HostPort: "",
 			},
 		},
 	}
@@ -456,9 +433,28 @@ func (b *Backend) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	inspect, err := b.cli.ContainerInspect(ctx, resp.ID)
+	if err != nil {
+		http.Error(w, "container inspect error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	bindings, ok := inspect.NetworkSettings.Ports[sshPort]
+	if !ok || len(bindings) == 0 {
+		http.Error(w, "no SSH port bindings found", http.StatusInternalServerError)
+		return
+	}
+
+	hostPortStr := bindings[0].HostPort
+	hostPort, err := strconv.Atoi(hostPortStr)
+	if err != nil {
+		http.Error(w, "invalid host port: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	writeJSON(w, http.StatusOK, connectResponse{
 		ID:         resp.ID,
-		Port:       freePort,
+		Port:       hostPort,
 		Username:   req.Username,
 		Password:   password,
 		TimeToLive: req.TimeToLive,
